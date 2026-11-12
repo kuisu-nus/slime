@@ -322,5 +322,32 @@ def test_rejects_when_fewer_rollouts_than_gbs():
         build_dp_schedule(args, tp, [3] * 6, global_batch_size=4, rollout_indices=[0, 0, 1, 1, 2, 2])
 
 
+@pytest.mark.unit
+def test_dynamic_degenerate_packing_drops_rollout_to_align():
+    """Every sample fills the token budget, so packing degenerates to one mbs
+    per sample. 5 samples with dp_size 2 would need 6 mbs; instead of asserting
+    the scheduler drops one whole rollout (never splitting a rollout group)."""
+    total_lengths = [100] * 5
+    rollout_indices = [0, 0, 1, 2, 2]  # 3 rollouts -> 5 segment samples
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=100)
+    tp = make_tp(dp_size=2)
+
+    partitions, mbi, nmb, gbs_per_step = build_dp_schedule(
+        args, tp, total_lengths, global_batch_size=3, rollout_indices=rollout_indices
+    )
+
+    assert gbs_per_step == [2], "the single-sample rollout should be dropped"
+    assert nmb == [2], "4 remaining samples over 2 ranks"
+    assert_invariants(
+        partitions,
+        mbi,
+        nmb,
+        dp_size=2,
+        expected_global_sample_indices={0, 1, 3, 4},
+        total_lengths=total_lengths,
+        max_per_bin=100,
+    )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

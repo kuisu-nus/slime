@@ -13,7 +13,11 @@ def get_packed_cp_local_indices(
     device: torch.device,
 ) -> torch.Tensor:
     """Map a THD CP rank's local tokens back to the full packed token stream."""
-
+    # CP=1: the local stream IS the full packed stream (data.py never applies
+    # the per-sequence 2*cp chunking), so no even-length requirement applies.
+    if cp_size == 1:
+        return torch.arange(int(cu_seqlens[-1]), device=device)
+    
     boundaries = [int(value) for value in cu_seqlens]
     indices = []
     for start, end in zip(boundaries[:-1], boundaries[1:], strict=True):

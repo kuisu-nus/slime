@@ -41,10 +41,7 @@ class Qwen3_5MultimodalRotaryEmbedding(MultimodalRotaryEmbedding):
 
         emb = torch.cat((mixed_freqs, mixed_freqs), dim=-1)[..., None, :].transpose(0, 1).contiguous()
         cp_group = cp_group or self.cp_group
-        if cp_group is not None and cp_group.size() > 1 and not packed_seq:
-            from megatron.core.models.common.embeddings.rope_utils import get_pos_emb_on_this_cp_rank
 
-            emb = get_pos_emb_on_this_cp_rank(emb, 0, cp_group)
         return emb
 
 

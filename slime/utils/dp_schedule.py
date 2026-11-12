@@ -30,8 +30,8 @@ Invariants guaranteed by :func:`build_dp_schedule` (asserted by the tests):
     individual sample larger than that cap lands alone in its own mbs (and
     that mbs is the only one allowed to exceed the cap);
   - the union of per-rank sample indices equals the set of samples kept
-    after trimming trailing rollouts (every kept sample placed exactly
-    once);
+    after trimming trailing rollouts (and dropping rollouts that cannot be
+    aligned into the dynamic schedule); every kept sample is placed once;
   - flattening ``micro_batch_indices`` for a rank yields
     ``range(num_samples_rank)`` (each rank's samples are tiled exactly
     once by its mbs schedule).
@@ -106,8 +106,9 @@ def build_dp_schedule(
 
     Returns:
         ``(partitions, micro_batch_indices, num_microbatches, global_batch_sizes)``.
-        ``global_batch_sizes[s]`` = rollout count for step s (constant
-        ``global_batch_size`` for every step).
+        ``global_batch_sizes[s]`` = rollout count for step s: normally
+        ``global_batch_size``, reduced when rollouts are dropped to make the
+        dynamic mbs schedule feasible.
     """
     dp_size = train_parallel_config["dp_size"]
     cp_size = train_parallel_config["cp_size"]
@@ -146,33 +147,72 @@ def build_dp_schedule(
     for step_i in range(num_steps):
         step_rollouts = rollout_ids[step_i * global_batch_size : (step_i + 1) * global_batch_size]
         sample_indices = [pos for rid in step_rollouts for pos in rollout_id_to_samples[rid]]
-        step_lengths = [total_lengths[i] for i in sample_indices]
-        global_batch_sizes.append(global_batch_size)
         assert len(sample_indices) >= dp_size, (
             f"step {step_i}: {len(sample_indices)} samples < dp_size {dp_size}; "
             f"each step needs at least one sample per rank."
         )
 
-        # 1. Pack samples in this step into mbs with one global pass.
-        # ``step_mbs`` indices are LOCAL into ``sample_indices``.
-        step_mbs = _pack_step_into_mbs(
-            step_lengths,
-            args=args,
-            use_dynamic_batch_size=args.use_dynamic_batch_size,
-            max_per_bin=max_per_bin,
-            micro_batch_size=getattr(args, "micro_batch_size", None),
-            balance_by_flops=args.balance_by_flops,
-        )
+        # 1. Pack samples in this step into mbs with one global pass, then align
+        # the mbs count to ``align_to``.
+        #
+        # Dynamic packing degenerates to one mbs per sample when every sample
+        # fills ``max_per_bin`` (e.g. full-context agentic segments). Splitting
+        # then cannot produce more mbs than there are samples, so a step whose
+        # aligned mbs count exceeds its own sample count is unschedulable. Drop
+        # whole rollouts (never splitting a rollout group) until it fits,
+        # mirroring the existing policy of dropping rollouts that don't fit.
+        while True:
+            # ``step_mbs`` indices are LOCAL into ``sample_indices``.
+            step_lengths = [total_lengths[i] for i in sample_indices]
+            step_mbs = _pack_step_into_mbs(
+                step_lengths,
+                args=args,
+                use_dynamic_batch_size=args.use_dynamic_batch_size,
+                max_per_bin=max_per_bin,
+                micro_batch_size=getattr(args, "micro_batch_size", None),
+                balance_by_flops=args.balance_by_flops,
+            )
+            target_K = max(((len(step_mbs) + align_to - 1) // align_to) * align_to, align_to)
+            if not args.use_dynamic_batch_size or target_K <= len(sample_indices):
+                break
+            if len(step_rollouts) <= 1:
+                raise AssertionError(
+                    f"dynamic path: step {step_i} needs {target_K} mbs but has only "
+                    f"{len(sample_indices)} samples in {len(step_rollouts)} rollout(s) "
+                    f"(align_to={align_to}). Raise --max-tokens-per-gpu or "
+                    f"--context-parallel-size so one mbs can hold more than one sample."
+                )
+            # Prefer the smallest rollout whose sample count flips the sample
+            # total onto an ``align_to`` boundary; fall back to the last one.
+            remainder = len(sample_indices) % align_to
+            candidates = [rid for rid in step_rollouts if len(rollout_id_to_samples[rid]) % align_to == remainder]
+            dropped = (
+                min(candidates, key=lambda rid: len(rollout_id_to_samples[rid])) if candidates else step_rollouts[-1]
+            )
+            dropped_samples = len(rollout_id_to_samples[dropped])
+            step_rollouts.remove(dropped)
+            sample_indices = [pos for rid in step_rollouts for pos in rollout_id_to_samples[rid]]
+            logger.warning(
+                "step %d: dropped rollout %s (%d samples); dynamic packing degenerated to one "
+                "mbs per sample and %d samples could not align to %d mbs. %d samples remain.",
+                step_i,
+                dropped,
+                dropped_samples,
+                len(sample_indices) + dropped_samples,
+                align_to,
+                len(sample_indices),
+            )
 
-        # 2. Align mbs count to a multiple of ``align_to``.
-        target_K = max(((len(step_mbs) + align_to - 1) // align_to) * align_to, align_to)
+        global_batch_sizes.append(len(step_rollouts))
+
+        # 2. Split multi-sample bins when the aligned count needs more mbs.
         if target_K != len(step_mbs):
             if args.use_dynamic_batch_size:
                 expand_bins_by_splitting(step_mbs, target_K, step_lengths)
                 assert len(step_mbs) == target_K, (
                     f"dynamic path: could only produce {len(step_mbs)} mbs after maximal splitting; "
-                    f"need {target_K}. step {step_i} has {len(sample_indices)} samples, below the "
-                    f"alignment threshold ({align_to})."
+                    f"need {target_K} (align_to={align_to}) but step {step_i} has only "
+                    f"{len(sample_indices)} samples."
                 )
             else:
                 raise AssertionError(
